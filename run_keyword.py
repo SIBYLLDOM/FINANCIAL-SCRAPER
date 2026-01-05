@@ -374,16 +374,23 @@ def run_keyword():
                         if start_index < 0: start_index = 0
                         new_rows = all_rows[start_index:]
                 
-                print(f"   ✅ Extracted {len(new_rows)} new rows from Page {page_no}. Starting detailed extraction...")
+                print(f"   ✅ Extracted {len(new_rows)} new rows from Page {page_no}. Starting detailed extraction (Parallel)...")
 
-                for row in new_rows:
-                    bid_res_url = row.get("bid_result_url")
-                    if bid_res_url:
-                        print(f"      👉 Processing Bid Result: {row.get('bid_no')}")
-                        print(f"      👉 Processing Bid Result: {row.get('bid_no')}")
-                        process_bid_result(bid_res_url, row.get('bid_no'), row.get('serial_no'))
-                    else:
-                        print(f"      ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+                tasks = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                    for row in new_rows:
+                        bid_res_url = row.get("bid_result_url")
+                        if bid_res_url:
+                            # Submit task
+                            tasks.append(
+                                executor.submit(process_bid_result, bid_res_url, row.get('bid_no'), row.get('serial_no'))
+                            )
+                        else:
+                            print(f"      ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+                    
+                    # Wait for all tasks to complete before moving to next page
+                    # This prevents overwhelming the system if many pages are scraped fast
+                    concurrent.futures.wait(tasks)
 
                 # E. NEXT PAGE NAVIGATION
                 if page_no < total_pages:
