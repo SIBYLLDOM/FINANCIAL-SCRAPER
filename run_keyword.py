@@ -6,6 +6,9 @@ import csv
 import re
 from bs4 import BeautifulSoup
 
+import concurrent.futures
+import threading
+
 # Add api folder to path to import api logic
 sys.path.append(os.path.join(os.getcwd(), 'api'))
 from api import fetch_html, extract_basic_info, extract_tables
@@ -24,41 +27,68 @@ BASIC_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_basic.csv")
 TECH_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_technical.csv")
 FIN_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_financial.csv")
 
+# Global Lock for CSV writing
+CSV_LOCK = threading.Lock()
+
 def init_detailed_csvs():
     """Initializes the detailed CSVs with headers if they don't exist."""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    
-    # We don't implement full header checks here because keys are dynamic for Basic, 
-    # but for Tables, we generally know headers might vary. 
-    # For now, we'll let the writer handle creating if checks fail, 
-    # OR we just rely on append mode.
     pass
 
 def save_dict_to_csv_append(data_dict, path):
     """Appends a dictionary as a single row CSV (keys as headers)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    file_exists = os.path.exists(path)
-    
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=data_dict.keys())
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(data_dict)
+    with CSV_LOCK:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        file_exists = os.path.exists(path)
+        
+        # Check if effectively empty (whitespace only or 0 bytes)
+        is_effectively_empty = not file_exists
+        if file_exists:
+            if os.path.getsize(path) == 0:
+                is_effectively_empty = True
+            else:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    if not content.strip():
+                        is_effectively_empty = True
+        
+        # If empty/whitespace, open in 'w' to truncate. Else 'a' to append.
+        mode = "w" if is_effectively_empty else "a"
+        
+        with open(path, mode, newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=data_dict.keys())
+            if is_effectively_empty:
+                writer.writeheader()
+            writer.writerow(data_dict)
     print(f"   ↳ Appended to {path}")
 
 def save_table_to_csv_append(headers, rows, path):
     """Appends table data (list of lists) to CSV."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    file_exists = os.path.exists(path)
-    
-    with open(path, "a", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        if not file_exists:
-            writer.writerow(headers)
-        writer.writerows(rows)
+    with CSV_LOCK:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        file_exists = os.path.exists(path)
+        
+        is_effectively_empty = not file_exists
+        if file_exists:
+            if os.path.getsize(path) == 0:
+                is_effectively_empty = True
+            else:
+                with open(path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                    if not content.strip():
+                        is_effectively_empty = True
+        
+        # If empty/whitespace, open in 'w' to truncate. Else 'a' to append.
+        mode = "w" if is_effectively_empty else "a"
+        
+        with open(path, mode, newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if is_effectively_empty:
+                writer.writerow(headers)
+            writer.writerows(rows)
     print(f"   ↳ Appended to {path}")
 
-def process_bid_result(url):
+def process_bid_result(url, bid_no, serial_no):
     """
     Fetches the bid result page and extracts details using api.py logic.
     Appends to 3 separate CSVs.
@@ -73,19 +103,79 @@ def process_bid_result(url):
         if basic_data and "bid_info" in basic_data:
             flat_data = {**basic_data.get("bid_info", {}), **basic_data.get("buyer_details", {})}
             if flat_data:
+                # Insert serial_no and bid_no at the beginning
+                flat_data = {"serial_no": serial_no, "bid_no": bid_no, **flat_data}
                 save_dict_to_csv_append(flat_data, BASIC_CSV)
         
         # 2. Tables (Technical / Financial)
         tech, fin = extract_tables(soup)
         
         if tech:
-            save_table_to_csv_append(tech["headers"], tech["rows"], TECH_CSV)
+            if "headers" in tech and "rows" in tech:
+                tech["headers"].insert(0, "bid_no")
+                tech["headers"].insert(0, "serial_no")
+                for r in tech["rows"]:
+                    r.insert(0, bid_no)
+                    r.insert(0, serial_no)
+                save_table_to_csv_append(tech["headers"], tech["rows"], TECH_CSV)
         
         if fin:
-            save_table_to_csv_append(fin["headers"], fin["rows"], FIN_CSV)
+            if "headers" in fin and "rows" in fin:
+                fin["headers"].insert(0, "bid_no")
+                fin["headers"].insert(0, "serial_no")
+                for r in fin["rows"]:
+                    r.insert(0, bid_no)
+                    r.insert(0, serial_no)
+                save_table_to_csv_append(fin["headers"], fin["rows"], FIN_CSV)
             
     except Exception as e:
         print(f"   ❌ Error processing detail page: {e}")
+
+# ... (Search and extract_total_counts remain the same) ...
+
+# In run_keyword, update the loop:
+
+    # ... (Setup code same as before) ...
+        
+        # Initialize ThreadPool
+        # We start it outside the loop or inside? Inside is fine if we wait for results.
+        # Actually better to keep executor open.
+        
+        while True:
+            # ... (Keyword input and Search logic same as before) ...
+
+            # ... (Pagination logic) ...
+            
+            while page_no <= total_pages:
+                # ... (Page checks same as before) ...
+                
+                # C. EXTRACT ROWS
+                # ... 
+
+                # D. PROCESS DETAILED ROWS (NEW ONES ONLY)
+                new_rows = []
+                # ... (Read new rows logic same as before) ...
+                
+                print(f"   ✅ Extracted {len(new_rows)} new rows from Page {page_no}. Starting detailed extraction (Parallel)...")
+
+                tasks = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+                    for row in new_rows:
+                        bid_res_url = row.get("bid_result_url")
+                        if bid_res_url:
+                            # Submit task
+                            tasks.append(
+                                executor.submit(process_bid_result, bid_res_url, row.get('bid_no'), row.get('serial_no'))
+                            )
+                        else:
+                            print(f"      ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+                    
+                    # Wait for all tasks to complete before moving to next page
+                    # This prevents overwhelming the system if many pages are scraped fast
+                    concurrent.futures.wait(tasks)
+
+                # E. NEXT PAGE NAVIGATION
+                # ...
 
 def search_keyword(page, keyword):
     """
@@ -155,16 +245,22 @@ def run_keyword():
     # Keep track of serial number across multiple searches if desired, 
     # but extractor logic usually takes a start_serial.
     # We can read the existing file to find the next serial.
+    # Keep track of serial number across multiple searches.
+    # We read the existing file to find the next serial.
     current_serial = 1
-    if os.path.exists(ROW_CSV):
-        with open(ROW_CSV, "r", encoding="utf-8") as f:
-            reader = csv.reader(f)
-            rows = list(reader)
-            if len(rows) > 1: # Header + data
-                try:
-                    current_serial = int(rows[-1][0]) + 1
-                except:
-                    pass
+    if os.path.exists(ROW_CSV) and os.path.getsize(ROW_CSV) > 0:
+        try:
+            with open(ROW_CSV, "r", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                rows = [r for r in reader if any(field.strip() for field in r)] # Filter empty rows
+                
+                if len(rows) > 1: # Header + at least one data row
+                    last_serial = rows[-1][0].strip()
+                    if last_serial.isdigit():
+                        current_serial = int(last_serial) + 1
+        except Exception as e:
+            print(f"⚠️ Warning reading existing serial: {e}")
+            pass
 
     try:
         page.goto(SITE_URL, timeout=60000)
@@ -174,7 +270,7 @@ def run_keyword():
         apply_filters(page)
         page.wait_for_load_state("networkidle")
 
-        # Initialize main row CSV
+        # Initialize main row CSV (creates header if file missing or empty)
         init_row_csv(ROW_CSV)
 
         while True:
@@ -284,7 +380,8 @@ def run_keyword():
                     bid_res_url = row.get("bid_result_url")
                     if bid_res_url:
                         print(f"      👉 Processing Bid Result: {row.get('bid_no')}")
-                        process_bid_result(bid_res_url)
+                        print(f"      👉 Processing Bid Result: {row.get('bid_no')}")
+                        process_bid_result(bid_res_url, row.get('bid_no'), row.get('serial_no'))
                     else:
                         print(f"      ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
 

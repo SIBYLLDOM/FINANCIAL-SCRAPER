@@ -17,7 +17,7 @@ HEADERS = [
 
 def init_csv(path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    if not os.path.exists(path):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
         with open(path, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow(HEADERS)
 
