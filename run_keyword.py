@@ -1,0 +1,215 @@
+
+import os
+import time
+import sys
+import csv
+from bs4 import BeautifulSoup
+
+# Add api folder to path to import api logic
+sys.path.append(os.path.join(os.getcwd(), 'api'))
+from api import fetch_html, extract_basic_info, extract_tables
+
+from browser import get_browser
+from filters import apply_filters
+from extractor import init_csv as init_row_csv, extract_current_page
+
+# ---------------- CONFIG ----------------
+SITE_URL = "https://bidplus.gem.gov.in/all-bids"
+OUTPUT_DIR = "output"
+
+# Output Files
+ROW_CSV = os.path.join(OUTPUT_DIR, "scraper_rowdata.csv")
+BASIC_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_basic.csv")
+TECH_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_technical.csv")
+FIN_CSV = os.path.join(OUTPUT_DIR, "scraper_single_bid_results_financial.csv")
+
+def init_detailed_csvs():
+    """Initializes the detailed CSVs with headers if they don't exist."""
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    
+    # We don't implement full header checks here because keys are dynamic for Basic, 
+    # but for Tables, we generally know headers might vary. 
+    # For now, we'll let the writer handle creating if checks fail, 
+    # OR we just rely on append mode.
+    pass
+
+def save_dict_to_csv_append(data_dict, path):
+    """Appends a dictionary as a single row CSV (keys as headers)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    file_exists = os.path.exists(path)
+    
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=data_dict.keys())
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(data_dict)
+    print(f"   ↳ Appended to {path}")
+
+def save_table_to_csv_append(headers, rows, path):
+    """Appends table data (list of lists) to CSV."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    file_exists = os.path.exists(path)
+    
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow(headers)
+        writer.writerows(rows)
+    print(f"   ↳ Appended to {path}")
+
+def process_bid_result(url):
+    """
+    Fetches the bid result page and extracts details using api.py logic.
+    Appends to 3 separate CSVs.
+    """
+    print(f"   ⏳ Fetching details from: {url}")
+    try:
+        html = fetch_html(url)
+        soup = BeautifulSoup(html, "html.parser")
+        
+        # 1. Basic Info
+        basic_data = extract_basic_info(soup)
+        if basic_data and "bid_info" in basic_data:
+            flat_data = {**basic_data.get("bid_info", {}), **basic_data.get("buyer_details", {})}
+            if flat_data:
+                save_dict_to_csv_append(flat_data, BASIC_CSV)
+        
+        # 2. Tables (Technical / Financial)
+        tech, fin = extract_tables(soup)
+        
+        if tech:
+            save_table_to_csv_append(tech["headers"], tech["rows"], TECH_CSV)
+        
+        if fin:
+            save_table_to_csv_append(fin["headers"], fin["rows"], FIN_CSV)
+            
+    except Exception as e:
+        print(f"   ❌ Error processing detail page: {e}")
+
+def search_keyword(page, keyword):
+    """
+    Inputs the keyword into the search bar and triggers the search.
+    """
+    print(f"\n🔍 Searching for Keyword: {keyword}")
+    
+    # Wait for the search bar to be visible
+    search_input = page.locator("#searchBid")
+    search_input.wait_for(state="visible", timeout=10000)
+    
+    # Clear and fill the search bar
+    search_input.fill("")
+    search_input.fill(keyword)
+    search_input.press("Enter")
+    
+    # Wait for the table/results to refresh.
+    page.wait_for_load_state("networkidle")
+    time.sleep(3) 
+
+def run_keyword():
+    print("\n🟡 PHASE-1: Keyword Scraper Started")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    playwright, browser, page = get_browser()
+    context = page.context
+
+    # Keep track of serial number across multiple searches if desired, 
+    # but extractor logic usually takes a start_serial.
+    # We can read the existing file to find the next serial.
+    current_serial = 1
+    if os.path.exists(ROW_CSV):
+        with open(ROW_CSV, "r", encoding="utf-8") as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+            if len(rows) > 1: # Header + data
+                try:
+                    current_serial = int(rows[-1][0]) + 1
+                except:
+                    pass
+
+    try:
+        page.goto(SITE_URL, timeout=60000)
+        page.wait_for_load_state("networkidle")
+
+        # Apply filters
+        apply_filters(page)
+        page.wait_for_load_state("networkidle")
+
+        # Initialize main row CSV
+        init_row_csv(ROW_CSV)
+
+        while True:
+            keyword = input("\n⌨️ Enter Keyword to search (or 'q' to quit): ").strip()
+            
+            if keyword.lower() == 'q':
+                break
+                
+            if not keyword:
+                print("⚠️ Please enter a valid Keyword.")
+                continue
+
+            # Search
+            search_keyword(page, keyword)
+
+            # Check for results
+            if page.locator("div.card").count() == 0:
+                print("❌ No results found for this Keyword.")
+                continue
+
+            # Capture how many rows currently exist in CSV to identify new ones
+            existing_row_count = 0
+            if os.path.exists(ROW_CSV):
+                with open(ROW_CSV, "r", encoding="utf-8") as f:
+                    existing_row_count = sum(1 for row in f)
+
+            # Extract current page (Appends to CSV)
+            print("📄 Extracting rows from current page...")
+            next_serial = extract_current_page(
+                page=page,
+                csv_path=ROW_CSV,
+                start_serial=current_serial,
+                browser_context=context,
+                result_csv_path=None
+            )
+            
+            # Update serial for next time
+            current_serial = next_serial
+
+            # --- DEEP EXTRACTION FOR NEW ROWS ---
+            # Read back the CSV to get the URLs of the rows we just added
+            new_rows = []
+            if os.path.exists(ROW_CSV):
+                with open(ROW_CSV, "r", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    all_rows = list(reader)
+                    # We added rows. The number of content lines (excluding header) 
+                    # grew.
+                    # existing_row_count included header.
+                    # so if existing_row_count was 1 (header only), we start at index 0.
+                    # calculate start index
+                    start_index = existing_row_count - 1 # because reader excludes header
+                    if start_index < 0: start_index = 0
+                    
+                    new_rows = all_rows[start_index:]
+            
+            print(f"✅ Extracted {len(new_rows)} new rows. Starting detailed extraction...")
+
+            for row in new_rows:
+                bid_res_url = row.get("bid_result_url")
+                if bid_res_url:
+                    print(f"\n   👉 Processing Bid Result: {row.get('bid_no')}")
+                    process_bid_result(bid_res_url)
+                else:
+                    print(f"   ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+
+            print(f"\n✅ Completed processing for keyword: '{keyword}'")
+
+    except Exception as e:
+        print(f"\n❌ An error occurred: {e}")
+    finally:
+        print("\n🛑 Closing browser...")
+        browser.close()
+        playwright.stop()
+
+if __name__ == "__main__":
+    run_keyword()
