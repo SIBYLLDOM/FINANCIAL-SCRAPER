@@ -3,6 +3,7 @@ import os
 import time
 import sys
 import csv
+import re
 from bs4 import BeautifulSoup
 
 # Add api folder to path to import api logic
@@ -99,11 +100,49 @@ def search_keyword(page, keyword):
     # Clear and fill the search bar
     search_input.fill("")
     search_input.fill(keyword)
-    search_input.press("Enter")
+    
+    # Try clicking the search button for better reliability
+    search_btn = page.locator("#searchBidRA")
+    if search_btn.count() > 0:
+        search_btn.click()
+    else:
+        # Fallback to Enter if button not found (though it should be there)
+        search_input.press("Enter")
     
     # Wait for the table/results to refresh.
+    # Sometimes networkidle is too fast if the search is AJAX
     page.wait_for_load_state("networkidle")
-    time.sleep(3) 
+    time.sleep(4)  # Increased wait slightly to ensure results render 
+
+def extract_total_counts(page):
+    """
+    Extracts total records and total pages from the customized pagination bar.
+    """
+    page.goto(f"{SITE_URL}", timeout=0, wait_until="networkidle")
+    time.sleep(1.5)
+    
+    # Apply sorting if needed (optional based on user preference, but good for consistency)
+    # apply_sorting(page) # Taking from pagination.py if needed, but keeping simple for now
+
+    total_records = 0
+    total_pages = 1
+
+    records_el = page.query_selector("span.pos-bottom")
+    if records_el:
+        txt = records_el.inner_text()
+        m = re.search(r"of\s+(\d+)\s+records", txt)
+        if m:
+            total_records = int(m.group(1))
+
+    last_page_el = page.query_selector(
+        "#light-pagination a.page-link:nth-last-child(2)"
+    )
+    if last_page_el:
+        t = (last_page_el.inner_text()).strip()
+        if t.isdigit():
+            total_pages = int(t)
+
+    return total_records, total_pages
 
 def run_keyword():
     print("\n🟡 PHASE-1: Keyword Scraper Started")
@@ -156,51 +195,125 @@ def run_keyword():
                 print("❌ No results found for this Keyword.")
                 continue
 
-            # Capture how many rows currently exist in CSV to identify new ones
-            existing_row_count = 0
-            if os.path.exists(ROW_CSV):
-                with open(ROW_CSV, "r", encoding="utf-8") as f:
-                    existing_row_count = sum(1 for row in f)
-
-            # Extract current page (Appends to CSV)
-            print("📄 Extracting rows from current page...")
-            next_serial = extract_current_page(
-                page=page,
-                csv_path=ROW_CSV,
-                start_serial=current_serial,
-                browser_context=context,
-                result_csv_path=None
-            )
+            # --- PAGINATION LOGIC (CUSTOM GEM) ---
             
-            # Update serial for next time
-            current_serial = next_serial
-
-            # --- DEEP EXTRACTION FOR NEW ROWS ---
-            # Read back the CSV to get the URLs of the rows we just added
-            new_rows = []
-            if os.path.exists(ROW_CSV):
-                with open(ROW_CSV, "r", encoding="utf-8") as f:
-                    reader = csv.DictReader(f)
-                    all_rows = list(reader)
-                    # We added rows. The number of content lines (excluding header) 
-                    # grew.
-                    # existing_row_count included header.
-                    # so if existing_row_count was 1 (header only), we start at index 0.
-                    # calculate start index
-                    start_index = existing_row_count - 1 # because reader excludes header
-                    if start_index < 0: start_index = 0
+            # 1. Get total pages first
+            total_records = 0
+            total_pages = 1
+            
+            try:
+                # Get record count
+                records_el = page.query_selector("span.pos-bottom")
+                if records_el:
+                    txt = records_el.inner_text()
+                    m = re.search(r"of\s+(\d+)\s+records", txt)
+                    if m:
+                        total_records = int(m.group(1))
+                
+                # Robust Page Count Extraction
+                # Get all elements in pagination (spans and anchors)
+                paging_items = page.query_selector_all("#light-pagination > *")
+                page_nums = []
+                for item in paging_items:
+                    t = item.inner_text().strip()
+                    if t.isdigit():
+                        page_nums.append(int(t))
+                
+                if page_nums:
+                    total_pages = max(page_nums)
                     
-                    new_rows = all_rows[start_index:]
-            
-            print(f"✅ Extracted {len(new_rows)} new rows. Starting detailed extraction...")
+            except Exception as e:
+                print(f"⚠️ Error reading pagination counts: {e}")
 
-            for row in new_rows:
-                bid_res_url = row.get("bid_result_url")
-                if bid_res_url:
-                    print(f"\n   👉 Processing Bid Result: {row.get('bid_no')}")
-                    process_bid_result(bid_res_url)
-                else:
-                    print(f"   ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+            print(f"📊 Found {total_records} records across {total_pages} pages.")
+
+            page_no = 1
+            
+            while page_no <= total_pages:
+                print(f"\n📄 Processing Page {page_no}/{total_pages}...")
+
+                # A. SCROLL TO TOP
+                page.evaluate("window.scrollTo(0, 0)")
+                time.sleep(0.5)
+
+                # B. SOFT WAIT FOR CARDS
+                # Poll until cards exist, but don't crash
+                max_retries = 30 # 30 * 0.5s = 15s max
+                cards_found = False
+                for _ in range(max_retries):
+                    if page.locator("div.card").count() > 0:
+                        cards_found = True
+                        break
+                    time.sleep(0.5)
+                
+                if not cards_found:
+                    print("⚠️ No cards found after wait. Moving to next check...")
+
+                # Capture how many rows currently exist in CSV to identify new ones
+                existing_row_count = 0
+                if os.path.exists(ROW_CSV):
+                    with open(ROW_CSV, "r", encoding="utf-8") as f:
+                        existing_row_count = sum(1 for row in f)
+
+                # C. EXTRACT ROWS
+                print("   ↳ Extracting rows...")
+                next_serial = extract_current_page(
+                    page=page,
+                    csv_path=ROW_CSV,
+                    start_serial=current_serial,
+                    browser_context=context,
+                    result_csv_path=None
+                )
+                
+                # Update serial for next time
+                current_serial = next_serial
+
+                # D. PROCESS DETAILED ROWS (NEW ONES ONLY)
+                new_rows = []
+                if os.path.exists(ROW_CSV):
+                    with open(ROW_CSV, "r", encoding="utf-8") as f:
+                        reader = csv.DictReader(f)
+                        all_rows = list(reader)
+                        start_index = existing_row_count - 1
+                        if start_index < 0: start_index = 0
+                        new_rows = all_rows[start_index:]
+                
+                print(f"   ✅ Extracted {len(new_rows)} new rows from Page {page_no}. Starting detailed extraction...")
+
+                for row in new_rows:
+                    bid_res_url = row.get("bid_result_url")
+                    if bid_res_url:
+                        print(f"      👉 Processing Bid Result: {row.get('bid_no')}")
+                        process_bid_result(bid_res_url)
+                    else:
+                        print(f"      ⏩ Skipping detailed extraction for {row.get('bid_no')} (No result URL)")
+
+                # E. NEXT PAGE NAVIGATION
+                if page_no < total_pages:
+                    next_page_num = page_no + 1
+                    selector = f'a.page-link[href="#page-{next_page_num}"]'
+                    print(f"   ⏭️ Attempting to click Page {next_page_num} link: {selector}")
+                    
+                    try:
+                        next_link = page.locator(selector).first
+                        if next_link.count() > 0:
+                            # Use force click or JS click as recommended
+                            try:
+                                next_link.click(force=True, timeout=3000)
+                            except:
+                                print("      ⚠️ Click failed, trying JS click...")
+                                page.evaluate(f"document.querySelector('{selector}').click()")
+                            
+                            # F. WAIT FOR RE-RENDER
+                            time.sleep(3) 
+                        else:
+                            print(f"   ⚠️ Link for Page {next_page_num} not found. Stopping pagination.")
+                            break
+                    except Exception as e:
+                         print(f"   ⚠️ Navigation error: {e}")
+                         break
+                
+                page_no += 1
 
             print(f"\n✅ Completed processing for keyword: '{keyword}'")
 
